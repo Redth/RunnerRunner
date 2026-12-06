@@ -68,6 +68,7 @@ public class HostGrain : Grain, IHostGrain
             _state.State.Labels[kvp.Key] = kvp.Value;
 
         await _state.WriteStateAsync();
+        await SyncToDocumentDb(labels);
     }
 
     public async Task SetResourceLimits(int maxDocker, int maxTart, int maxNative)
@@ -203,7 +204,7 @@ public class HostGrain : Grain, IHostGrain
         _heartbeatTimer = null;
     }
 
-    private async Task SyncToDocumentDb()
+    private async Task SyncToDocumentDb(Dictionary<string, string>? updatedLabels = null)
     {
         try
         {
@@ -228,7 +229,7 @@ public class HostGrain : Grain, IHostGrain
                 if (legacy != null)
                 {
                     CopyUserManagedFields(legacy, existing);
-                    await AdoptOperatorSettings(legacy);
+                    await AdoptOperatorSettings(legacy, updatedLabels);
                 }
 
                 ApplyProjection(existing);
@@ -249,7 +250,7 @@ public class HostGrain : Grain, IHostGrain
                     await store.Remove<Core.Models.Host>(legacy.Id);
                 }
 
-                await AdoptOperatorSettings(existing);
+                await AdoptOperatorSettings(existing, updatedLabels);
                 ApplyProjection(existing);
                 await store.Update(existing);
             }
@@ -261,22 +262,35 @@ public class HostGrain : Grain, IHostGrain
     }
 
     /// <summary>
-    /// Backend limits and routing group are edited on the host document (Hosts page
+    /// Backend limits, labels and routing group are edited on the host document (Hosts page
     /// and new-host defaults), so the document wins over grain state.
     /// </summary>
-    private async Task AdoptOperatorSettings(Core.Models.Host host)
+    private async Task AdoptOperatorSettings(Core.Models.Host host, Dictionary<string, string>? updatedLabels = null)
     {
         var state = _state.State;
+        var labels = new Dictionary<string, string>(host.Labels);
+        labels["os"] = state.Platform.ToString().ToLowerInvariant();
+        if (state.Architecture is not null)
+            labels["arch"] = state.Architecture.ToLowerInvariant();
+        if (updatedLabels is not null)
+        {
+            foreach (var (key, value) in updatedLabels)
+                labels[key] = value;
+        }
+
         if (state.MaxDockerContainers == host.MaxDockerContainers
             && state.MaxTartVMs == host.MaxTartVMs
             && state.MaxNativeProcesses == host.MaxNativeProcesses
-            && state.GroupId == host.GroupId)
+            && state.GroupId == host.GroupId
+            && state.Labels.Count == labels.Count
+            && labels.All(kv => state.Labels.TryGetValue(kv.Key, out var value) && value == kv.Value))
             return;
 
         state.MaxDockerContainers = host.MaxDockerContainers;
         state.MaxTartVMs = host.MaxTartVMs;
         state.MaxNativeProcesses = host.MaxNativeProcesses;
         state.GroupId = host.GroupId;
+        state.Labels = labels;
         await _state.WriteStateAsync();
     }
 
@@ -357,6 +371,9 @@ public class HostGrain : Grain, IHostGrain
 
         if (target.ReportedEnvironment.Count == 0 && source.ReportedEnvironment.Count > 0)
             target.ReportedEnvironment = new Dictionary<string, string>(source.ReportedEnvironment);
+
+        foreach (var (key, value) in source.Labels)
+            target.Labels.TryAdd(key, value);
 
         if (target.CreatedAt == default && source.CreatedAt != default)
             target.CreatedAt = source.CreatedAt;

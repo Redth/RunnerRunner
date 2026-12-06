@@ -5,6 +5,11 @@ using RunnerRunner.Server.Grains.Interfaces;
 using RunnerRunner.Server.Grains.State;
 using RunnerRunner.Server.Tests.TestSupport;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using RunnerRunner.Core.Hub;
+using RunnerRunner.Server.Services;
+using RunnerRunner.Server.Services.HostWorkers;
 using Shiny.DocumentDb;
 
 namespace RunnerRunner.Server.Tests.Grains;
@@ -101,6 +106,112 @@ public sealed class GrainStateTests
         await host.IncrementRunningCount(ExecutionBackend.Native);
         Assert.False(await host.CanAcceptRunner(ExecutionBackend.Native));
         await host.DecrementRunningCount(ExecutionBackend.Native);
+    }
+
+    [Fact]
+    public async Task HostGrain_CustomCapabilitiesSurviveHeartbeatAndWorkerReconnect()
+    {
+        var hostId = OrleansTestIds.Create("custom-capabilities");
+        var store = _fixture.DocumentStore;
+        await store.Insert(new Host
+        {
+            Id = hostId,
+            Name = hostId,
+            Platform = HostPlatform.Linux,
+            Labels = new Dictionary<string, string>
+            {
+                ["unity"] = "true",
+                ["gpu"] = "true",
+                ["pool"] = "build-farm"
+            }
+        });
+
+        var host = _grainFactory.GetGrain<IHostGrain>(hostId);
+        await host.Register(hostId, HostPlatform.Linux, "x64", "1.0.0");
+        await host.RecordHeartbeat("peer", 0, null);
+        await host.MarkOffline();
+
+        using var tasks = new LongRunningTaskService(NullLogger<LongRunningTaskService>.Instance);
+        var processor = new HostWorkerEventProcessor(
+            store, _grainFactory, new HostWorkerLogCache(new ConfigurationBuilder().Build()), tasks,
+            new ConfigurationBuilder().Build(), NullLogger<HostWorkerEventProcessor>.Instance);
+        await processor.WorkerConnectedAsync(
+            new AgentInfo
+            {
+                AgentId = hostId,
+                Name = hostId,
+                Platform = HostPlatform.Linux,
+                Architecture = "x64",
+                Capabilities = ["docker", "native"]
+            },
+            "reconnected-peer",
+            new Dictionary<string, string> { ["docker"] = "true", ["native"] = "true" },
+            null,
+            CancellationToken.None);
+
+        var projected = await store.Get<Host>(hostId);
+        Assert.NotNull(projected);
+        Assert.Contains("unity", projected.Capabilities);
+        Assert.Contains("gpu", projected.Capabilities);
+        Assert.Contains("docker", projected.Capabilities);
+        Assert.DoesNotContain("pool", projected.Capabilities);
+        Assert.Equal("build-farm", projected.Labels["pool"]);
+        Assert.Equal("true", (await host.GetState()).Labels["unity"]);
+
+        var profile = new RunnerProfile
+        {
+            Name = "unity-runner",
+            RequiredHostPlatform = HostPlatform.Linux,
+            ExecutionBackend = ExecutionBackend.Docker,
+            RequiredHostCapabilities = ["unity", "gpu"]
+        };
+        var rule = new ProvisioningRule
+        {
+            Name = "unity-rule",
+            Type = ProvisioningType.Webhook,
+            LabelMappings = [new LabelProfileMapping { ProfileId = profile.Id }]
+        };
+        var capacity = CapacityPlanningService.EvaluateRuleCapacity(
+            rule, [projected], new Dictionary<string, RunnerProfile> { [profile.Id] = profile }, [], []);
+        Assert.Equal(1, Assert.Single(capacity.MappedRunners).MatchingHosts);
+    }
+
+    [Fact]
+    public async Task HostGrain_LabelEditsUpdateCapabilitiesImmediatelyAndDoNotResurrectRemovedLabels()
+    {
+        var hostId = OrleansTestIds.Create("edited-capabilities");
+        var host = _grainFactory.GetGrain<IHostGrain>(hostId);
+        var store = _fixture.DocumentStore;
+        await host.Register(hostId, HostPlatform.Linux, "x64", "1.0.0");
+        await host.UpdateLabels(new Dictionary<string, string> { ["docker"] = "true" });
+
+        var edited = await store.Get<Host>(hostId);
+        Assert.NotNull(edited);
+        edited.Labels["unity"] = "true";
+        edited.Labels["gpu"] = "TRUE";
+        await store.Update(edited);
+        await host.UpdateLabels(edited.Labels);
+
+        var projected = await store.Get<Host>(hostId);
+        Assert.NotNull(projected);
+        Assert.Contains("unity", projected.Capabilities);
+        Assert.Contains("gpu", projected.Capabilities);
+        Assert.Contains("docker", projected.Capabilities);
+
+        projected.Labels.Remove("unity");
+        projected.Labels["gpu"] = "false";
+        await store.Update(projected);
+        await host.UpdateLabels(projected.Labels);
+        await host.RecordHeartbeat("peer", 0, null);
+        await host.Register(hostId, HostPlatform.Linux, "x64", "1.0.1");
+
+        projected = await store.Get<Host>(hostId);
+        Assert.NotNull(projected);
+        Assert.DoesNotContain("unity", projected.Capabilities);
+        Assert.DoesNotContain("gpu", projected.Capabilities);
+        Assert.Contains("docker", projected.Capabilities);
+        Assert.False(projected.Labels.ContainsKey("unity"));
+        Assert.Equal("false", (await host.GetState()).Labels["gpu"]);
     }
 
     [Fact]

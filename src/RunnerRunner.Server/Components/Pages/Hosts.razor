@@ -819,6 +819,7 @@
         var hostGrain = GrainFactory.GetGrain<IHostGrain>(host.Id);
         await hostGrain.SetResourceLimits(host.MaxDockerContainers, host.MaxTartVMs, host.MaxNativeProcesses);
         await hostGrain.SetGroupId(host.GroupId);
+        await hostGrain.UpdateLabels(host.Labels);
         configureHost = null;
         await ReloadData();
     }

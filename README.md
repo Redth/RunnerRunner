@@ -372,6 +372,8 @@ Capacity is calculated from the narrowest remaining limit:
 
 For a runner target in a rule, the effective host capacity is the sum of matching hosts' backend limits for the selected backend. If a webhook rule allows 10 concurrent jobs, and the matching host route has 3 hosts with 4 Docker slots each, the rule cap of 10 is narrower than the host route's 12 slots. A backend limit of `0` disables that backend on that host. HostWorker-advertised capabilities seed default backend limits for new hosts and remain available for optional target-specific routing filters.
 
+Custom host labels saved under **Hosts > Configure**, such as `unity=true` or `gpu=true`, also become host capabilities for target routing. They remain saved across heartbeats and service restarts. Removing a label or setting it to `false` removes that custom capability.
+
 ### 6. Runner image/backend info in the GHA job log
 
 Every runner deployed by RunnerRunner surfaces its backend, image, host, and
