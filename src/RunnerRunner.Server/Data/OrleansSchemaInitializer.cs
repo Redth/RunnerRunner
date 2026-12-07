@@ -27,7 +27,15 @@ public static class OrleansSchemaInitializer
         var scriptDirectory = Path.Combine(AppContext.BaseDirectory, "postgres-init");
 
         await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+
+        // After a host reboot Docker restarts every container at once (compose depends_on
+        // is not honoured), so Postgres may still be starting up (57P03) or not listening yet.
+        await RetryTransientAsync(
+            connection.OpenAsync,
+            logger,
+            MaxOpenAttempts,
+            OpenRetryDelay,
+            cancellationToken);
 
         await ExecuteNonQueryAsync(
             connection,
@@ -88,6 +96,36 @@ public static class OrleansSchemaInitializer
                 connection,
                 $"SELECT pg_advisory_unlock({AdvisoryLockId});",
                 CancellationToken.None);
+        }
+    }
+
+    private const int MaxOpenAttempts = 30;
+    private static readonly TimeSpan OpenRetryDelay = TimeSpan.FromSeconds(2);
+
+    internal static async Task RetryTransientAsync(
+        Func<CancellationToken, Task> action,
+        ILogger logger,
+        int maxAttempts,
+        TimeSpan delay,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await action(cancellationToken);
+                return;
+            }
+            catch (NpgsqlException ex) when (ex.IsTransient && attempt < maxAttempts)
+            {
+                logger.LogWarning(
+                    "PostgreSQL not ready (attempt {Attempt}/{MaxAttempts}): {Message}. Retrying in {Delay}.",
+                    attempt,
+                    maxAttempts,
+                    ex.Message,
+                    delay);
+                await Task.Delay(delay, cancellationToken);
+            }
         }
     }
 
