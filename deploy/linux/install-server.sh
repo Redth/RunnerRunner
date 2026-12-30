@@ -166,7 +166,7 @@ Build tag: {{index .Config.Labels "org.opencontainers.image.ref.name"}}'
 }
 
 case "\${1:-status}" in
-  update) shift; exec "${INSTALL_DIR}/update-server.sh" "\$@" ;;
+  update) shift; INSTALL_DIR="${INSTALL_DIR}" BIN_PATH="${BIN_PATH}" exec "${INSTALL_DIR}/update-server.sh" "\$@" ;;
   version) show_version ;;
   status) exec docker compose --env-file .env -f compose.yaml ps ;;
   logs) shift; exec docker compose --env-file .env -f compose.yaml logs -f "\$@" ;;
